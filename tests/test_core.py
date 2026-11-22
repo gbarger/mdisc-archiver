@@ -39,25 +39,31 @@ class CoreTests(unittest.TestCase):
     def scan(self):
         return scanner.scan(self.cat, log=self.log.append)
 
-    def plan_and_burn(self, usable=10**9):
-        chosen, used, _ = planner.plan(self.cat.pending_files(), usable)
-        d = self.cat.create_disc(chosen, used)
+    def plan(self, **kw):
+        return planner.plan_disc(self.cat, log=self.log.append, **kw)[0]
+
+    def plan_and_burn(self):
+        d = self.plan()
         self.cat.set_status(d["id"], "burned")
         return d
+
+    def disc_paths(self, d):
+        return [r["disc_path"] for r in self.cat.disc_contents(d["id"])]
 
     def test_scan_finds_new_files_and_skips_excludes(self):
         new, errors = self.scan()
         self.assertEqual((new, errors), (3, 0))
         paths = [p["rel_path"] for p in self.cat.pending_files()]
         self.assertEqual(paths, ["2024/a.jpg", "2024/b.jpg", "2025/c.mp4"])
+        self.assertEqual({p["sha256"] for p in self.cat.pending_files()}, {None})   # nothing read yet
 
-    def test_scan_reports_progress_and_skips_excluded_folders(self):
+    def test_plan_reports_progress_and_scan_skips_excluded_folders(self):
         write(os.path.join(self.lib, "skip.tmp", "x.jpg"), b"x")
+        self.scan()
         calls = []
-        scanner.scan(self.cat, log=self.log.append, progress=lambda text, pct: calls.append((text, pct)))
-        self.assertTrue(calls)
+        d = self.plan(progress=lambda text, pct: calls.append((text, pct)))
         self.assertEqual(calls[-1][1], 100)
-        self.assertNotIn("skip.tmp/x.jpg", [p["rel_path"] for p in self.cat.pending_files()])
+        self.assertEqual(self.disc_paths(d), ["Photos/2024/a.jpg", "Photos/2024/b.jpg", "Photos/2025/c.mp4"])
 
     def test_ignore_list_defaults_and_edits(self):
         write(os.path.join(self.lib, "2024", ".DS_Store"), b"x")
@@ -104,6 +110,8 @@ class CoreTests(unittest.TestCase):
         self.plan_and_burn()
         shutil.move(os.path.join(self.lib, "2024", "a.jpg"), os.path.join(self.lib, "a_moved.jpg"))
         self.scan()
+        self.assertEqual([p["rel_path"] for p in self.cat.pending_files()], ["a_moved.jpg"])  # not read yet
+        self.assertIsNone(self.plan())                     # fingerprinted: already on MD-0001
         self.assertEqual(self.cat.pending_files(), [])
         hits = self.cat.search("a_moved")
         self.assertEqual(hits[0]["disc_label"], "MD-0001")
@@ -118,13 +126,34 @@ class CoreTests(unittest.TestCase):
         self.scan()
         pending = self.cat.pending_files()
         self.assertEqual([x["rel_path"] for x in pending], ["2024/a.jpg"])
-        old = [r for r in self.cat.search("a.jpg") if not r["present"]]
-        self.assertEqual(old[0]["disc_label"], "MD-0001")
+        d = self.plan_and_burn()
+        self.assertEqual((d["label"], self.disc_paths(d)), ("MD-0002", ["Photos/2024/a.jpg"]))
+        hits = {(r["present"], r["disc_label"]) for r in self.cat.search("2024/a.jpg")}
+        self.assertEqual(hits, {(0, "MD-0001"), (1, "MD-0002")})   # both versions kept, same path
+
+    def test_file_changed_between_scan_and_plan_is_left_out(self):
+        self.scan()
+        p = os.path.join(self.lib, "2024", "b.jpg")
+        write(p, b"edited")
+        os.utime(p, (2_000_000_000, 2_000_000_000))
+        d, _, changed = planner.plan_disc(self.cat, log=self.log.append)
+        self.assertEqual(changed, 1)
+        self.assertEqual(self.disc_paths(d), ["Photos/2024/a.jpg", "Photos/2025/c.mp4"])
+
+    def test_cancelled_plan_creates_no_disc(self):
+        self.scan()
+        cancel = threading.Event()
+        cancel.set()
+        self.assertIsNone(self.plan(cancel=cancel))
+        self.assertIsNone(self.cat.planned_disc())
+        self.assertEqual(len(self.cat.pending_files()), 3)
 
     def test_duplicate_content_burned_once(self):
         write(os.path.join(self.lib, "copy", "a_copy.jpg"), b"a" * 5000)
         self.scan()
-        self.assertEqual(len(self.cat.pending_files()), 3)
+        self.assertEqual(len(self.cat.pending_files()), 4)   # not read yet, so the copy isn't known
+        self.assertEqual(len(self.disc_paths(self.plan())), 3)
+        self.assertIn("1 file(s) are already on a disc", "\n".join(self.log))
 
     def test_failed_disc_returns_files_to_pending(self):
         self.scan()
@@ -134,20 +163,48 @@ class CoreTests(unittest.TestCase):
 
     def test_cancel_plan_frees_label(self):
         self.scan()
-        chosen, used, _ = planner.plan(self.cat.pending_files(), 10**9)
-        d = self.cat.create_disc(chosen, used)
+        d = self.plan()
         self.assertEqual(len(self.cat.pending_files()), 0)   # planned files are reserved
         self.cat.cancel_plan(d["id"])
         self.assertEqual(len(self.cat.pending_files()), 3)
-        self.assertEqual(self.cat.create_disc(chosen, used)["label"], "MD-0001")
+        self.assertEqual(self.plan()["label"], "MD-0001")
 
     def test_planner_respects_capacity_and_flags_oversized(self):
-        files = [{"size": 5000}, {"size": 7000}, {"size": 20000}, {"size": 3000}]
-        usable = planner.space_on_disc(5000) + planner.space_on_disc(3000)
-        chosen, used, oversized = planner.plan(files, usable)
-        self.assertEqual([f["size"] for f in chosen], [5000, 3000])
-        self.assertLessEqual(used, usable)
-        self.assertEqual([f["size"] for f in oversized], [20000])
+        # a_dup.jpg is a copy of a.jpg: its reserved space is released once it's fingerprinted, so b.jpg fits.
+        write(os.path.join(self.lib, "2024", "a_dup.jpg"), b"a" * 5000)
+        usable = planner.space_on_disc(5000) + planner.space_on_disc(7000)
+        self.cat.set("capacity_bytes", usable)
+        self.cat.set("reserve_bytes", 0)
+        self.scan()
+        d, oversized, _ = planner.plan_disc(self.cat, log=self.log.append)
+        self.assertEqual(self.disc_paths(d), ["Photos/2024/a.jpg", "Photos/2024/b.jpg"])
+        self.assertLessEqual(d["bytes_used"], usable)
+        self.assertEqual([f["rel_path"] for f in oversized], ["2025/c.mp4"])
+
+    def test_old_catalog_is_migrated_and_keeps_fingerprints(self):
+        path = os.path.join(self.tmp, "old", "catalog.sqlite")
+        os.makedirs(os.path.dirname(path))
+        db = sqlite3.connect(path)
+        db.executescript("""
+            CREATE TABLE sources(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, label TEXT UNIQUE NOT NULL,
+                                 active INTEGER NOT NULL DEFAULT 1);
+            CREATE TABLE files(id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES sources(id),
+                rel_path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, sha256 TEXT NOT NULL,
+                first_seen TEXT NOT NULL, present INTEGER NOT NULL DEFAULT 1, last_scan INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(source_id, rel_path, size, mtime));
+            INSERT INTO sources VALUES(1, '/x', 'x', 1);
+            INSERT INTO files VALUES(7, 1, 'a.jpg', 10, 20, 'abc', '2026-01-01', 1, 1);
+        """)
+        db.commit()
+        db.close()
+        cat = Catalog(path)
+        try:
+            self.assertEqual(cat.db.execute("SELECT id, sha256 FROM files").fetchall()[0][:], (7, "abc"))
+            cat.add_file(1, "b.jpg", 1, 2, None, 2)
+            cat.commit()
+            self.assertEqual(cat.db.execute("SELECT COUNT(*) FROM files WHERE sha256 IS NULL").fetchone()[0], 1)
+        finally:
+            cat.close()
 
     def test_removed_source_files_not_pending(self):
         self.scan()
@@ -156,8 +213,7 @@ class CoreTests(unittest.TestCase):
 
     def test_prepare_writes_manifest_and_index(self):
         self.scan()
-        chosen, used, _ = planner.plan(self.cat.pending_files(), 10**9)
-        d = self.cat.create_disc(chosen, used)
+        d = self.plan()
         manifest, index_dir = burner.prepare(self.cat, d, self.log.append)
         lines = open(manifest, encoding="utf-8").read().splitlines()
         self.assertEqual(lines[0].split("\t")[0], "Photos\\2024\\a.jpg")
@@ -172,16 +228,14 @@ class CoreTests(unittest.TestCase):
 
     def test_prepare_rejects_changed_files(self):
         self.scan()
-        chosen, used, _ = planner.plan(self.cat.pending_files(), 10**9)
-        d = self.cat.create_disc(chosen, used)
+        d = self.plan()
         os.remove(os.path.join(self.lib, "2024", "b.jpg"))
         with self.assertRaises(RuntimeError):
             burner.prepare(self.cat, d, self.log.append)
 
     def test_verify_against_exported_folder(self):
         self.scan()
-        chosen, used, _ = planner.plan(self.cat.pending_files(), 10**9)
-        d = self.cat.create_disc(chosen, used)
+        d = self.plan()
         _, index_dir = burner.prepare(self.cat, d, self.log.append)
         out = burner.export_folder(self.cat, d, index_dir, os.path.join(self.tmp, "export"), self.log.append)
         self.cat.set_status(d["id"], "burned")

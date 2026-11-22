@@ -70,10 +70,64 @@ def _fmt_time(sec):
     return f"{sec / 60:.0f} min" if sec >= 60 else f"{sec:.0f} s"
 
 
-def scan(cat, log=print, cancel=None, progress=None):
-    """Scan every active source. Returns (new_files, errors).
+def hash_parallel(next_item, on_done, cancel=None, report=None):
+    """Fingerprint files on HASH_WORKERS threads; the database is only touched on the calling thread.
 
-    progress(text, pct) is called a few times per second; pct is None while the total is unknown.
+    next_item() -> (path, payload) or None, called whenever a worker is free (None means "nothing right now").
+    on_done(payload, sha, error) is called for each file; error is an OSError, or None on success.
+    report(done_bytes, rate) is called a few times per second and once at the end.
+    Returns False if cancelled.
+    """
+    done_bytes = 0
+    lock = threading.Lock()
+
+    def add_bytes(n):
+        nonlocal done_bytes
+        with lock:
+            done_bytes += n
+
+    def work(path, payload):
+        try:
+            return payload, sha256_file(path, cancel, add_bytes), None
+        except InterruptedError:
+            raise
+        except OSError as e:
+            return payload, None, e
+
+    def cancelled():
+        return cancel is not None and cancel.is_set()
+
+    started = last = time.monotonic()
+    running = set()
+    with ThreadPoolExecutor(HASH_WORKERS) as pool:
+        while True:
+            while len(running) < HASH_WORKERS * 2 and not cancelled():
+                item = next_item()
+                if item is None:
+                    break
+                running.add(pool.submit(work, *item))
+            if not running:
+                break
+            finished, running = wait(running, timeout=REPORT_EVERY, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                try:
+                    on_done(*fut.result())
+                except InterruptedError:
+                    pass
+            now = time.monotonic()
+            if report and now - last > REPORT_EVERY:
+                last = now
+                report(done_bytes, done_bytes / max(now - started, 0.001))
+    if report:
+        report(done_bytes, done_bytes / max(time.monotonic() - started, 0.001))
+    return not cancelled()
+
+
+def scan(cat, log=print, cancel=None, progress=None):
+    """List every active source and record new or changed files. File contents are not read here:
+    new files are fingerprinted when a disc is planned. Returns (new_files, errors).
+
+    progress(text, pct) is called a few times per second; pct is None because the total is unknown.
     """
     progress = progress or (lambda text, pct: None)
     patterns = [p.lower() for p in cat.excludes()]
@@ -85,9 +139,8 @@ def scan(cat, log=print, cancel=None, progress=None):
         errors += 1
         log(msg)
 
-    # Phase 1: list every file and mark already-known versions as seen. No file contents are read.
-    sources, todo = [], []          # todo: (source_id, rel, full_path, size, mtime)
-    checked, cloud_only, last = 0, 0, 0.0
+    sources = []
+    checked, new_count, new_bytes, cloud_only, last = 0, 0, 0, 0, 0.0
     for src in cat.active_sources():
         if not os.path.isdir(src["path"]):
             log(f"Source not found, skipped: {src['path']}")
@@ -102,81 +155,25 @@ def scan(cat, log=print, cancel=None, progress=None):
                 continue
             mtime = st.st_mtime_ns // 1_000_000_000
             if not cat.touch_file(src["id"], rel, st.st_size, mtime, scan_id):
-                todo.append((src["id"], rel, entry.path, st.st_size, mtime))
+                cat.add_file(src["id"], rel, st.st_size, mtime, None, scan_id)
+                new_count += 1
+                new_bytes += st.st_size
                 if getattr(st, "st_file_attributes", 0) & CLOUD_ONLY:
                     cloud_only += 1
             checked += 1
             if time.monotonic() - last > REPORT_EVERY:
                 last = time.monotonic()
-                progress(f"Listing files: {checked:,} found, {len(todo):,} new or changed", None)
+                progress(f"Listing files: {checked:,} found, {new_count:,} new or changed", None)
     cat.commit()
     if cancel and cancel.is_set():
-        log("Scan cancelled. Run Scan again to finish.")
-        return 0, errors
-
-    total_bytes = sum(t[3] for t in todo)
-    log(f"  {checked:,} files checked, {len(todo):,} new or changed ({total_bytes / 1e9:,.1f} GB) to fingerprint.")
-    if cloud_only:
-        log(f"  Note: {cloud_only:,} of them are online-only cloud files (e.g. OneDrive). Reading them downloads "
-            "them first, which is slow and uses local disk space. Set the folder to 'Always keep on this device' "
-            "to download them in advance.")
-
-    # Phase 2: hash new files in parallel; only this thread touches the database.
-    new_count, done_bytes = 0, 0
-    lock = threading.Lock()
-
-    def add_bytes(n):
-        nonlocal done_bytes
-        with lock:
-            done_bytes += n
-
-    def hash_one(t):
-        return t, sha256_file(t[2], cancel, add_bytes)
-
-    def report(now):
-        rate = done_bytes / max(now - started, 0.001)
-        left = f", about {_fmt_time((total_bytes - done_bytes) / rate)} left" if rate > 0 else ""
-        progress(f"Fingerprinting: {new_count:,} of {len(todo):,} files, "
-                 f"{done_bytes / 1e9:,.1f} of {total_bytes / 1e9:,.1f} GB, {rate / 1e6:,.0f} MB/s{left}",
-                 100 * done_bytes / total_bytes if total_bytes else 100)
-
-    complete = True
-    started = last = last_commit = time.monotonic()
-    pending_iter = iter(todo)
-    running = set()
-    with ThreadPoolExecutor(HASH_WORKERS) as pool:
-        while True:
-            while len(running) < HASH_WORKERS * 2 and not (cancel and cancel.is_set()):
-                t = next(pending_iter, None)
-                if t is None:
-                    break
-                running.add(pool.submit(hash_one, t))
-            if not running:
-                break
-            finished, running = wait(running, timeout=REPORT_EVERY, return_when=FIRST_COMPLETED)
-            for fut in finished:
-                try:
-                    (source_id, rel, _, size, mtime), sha = fut.result()
-                except InterruptedError:
-                    complete = False
-                    continue
-                except OSError as e:
-                    error(f"  Could not read {e.filename or ''}: {e}")
-                    continue
-                cat.add_file(source_id, rel, size, mtime, sha, scan_id)
-                new_count += 1
-            now = time.monotonic()
-            if now - last_commit > COMMIT_EVERY:
-                cat.commit()
-                last_commit = now
-            if now - last > REPORT_EVERY:
-                last = now
-                report(now)
-    report(time.monotonic())
-    cat.commit()
-    if not complete or (cancel and cancel.is_set()):
         log("Scan cancelled. New files found so far are saved; run Scan again to finish.")
         return new_count, errors
     for src in sources:
         cat.finish_source_scan(src["id"], scan_id)
+    log(f"  {checked:,} files checked, {new_count:,} new or changed ({new_bytes / 1e9:,.1f} GB). "
+        "They are fingerprinted when you plan a disc.")
+    if cloud_only:
+        log(f"  Note: {cloud_only:,} of them are online-only cloud files (e.g. OneDrive). Planning a disc "
+            "downloads them first, which is slow and uses local disk space. Set the folder to "
+            "'Always keep on this device' to download them in advance.")
     return new_count, errors

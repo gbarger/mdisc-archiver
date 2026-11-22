@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS files(
     rel_path TEXT NOT NULL,
     size INTEGER NOT NULL,
     mtime INTEGER NOT NULL,
-    sha256 TEXT NOT NULL,
+    sha256 TEXT,                    -- NULL until fingerprinted (when a disc is planned)
     first_seen TEXT NOT NULL,
     present INTEGER NOT NULL DEFAULT 1,
     last_scan INTEGER NOT NULL DEFAULT 0,
@@ -113,7 +113,32 @@ class Catalog:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._allow_null_sha()
         self.db.commit()
+
+    def _allow_null_sha(self):
+        """Catalogs made before fingerprinting moved to Plan have files.sha256 NOT NULL; rebuild that table."""
+        cols = {r["name"]: r for r in self.db.execute("PRAGMA table_info(files)")}
+        if not cols["sha256"]["notnull"]:
+            return
+        files_sql = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS files("):SCHEMA.index("CREATE INDEX")]
+        self.db.commit()
+        self.db.execute("PRAGMA foreign_keys=OFF")
+        try:
+            self.db.executescript(
+                "BEGIN;"
+                + files_sql.replace("IF NOT EXISTS files(", "files_new(")
+                + "INSERT INTO files_new SELECT id, source_id, rel_path, size, mtime, sha256, first_seen, present,"
+                  " last_scan FROM files;"
+                  "DROP TABLE files;"
+                  "ALTER TABLE files_new RENAME TO files;"
+                  "CREATE INDEX files_sha ON files(sha256);"
+                  "COMMIT;")
+        except sqlite3.Error:
+            self.db.rollback()
+            raise
+        finally:
+            self.db.execute("PRAGMA foreign_keys=ON")
 
     def close(self):
         self.db.close()
@@ -193,6 +218,7 @@ class Catalog:
         return cur.rowcount > 0
 
     def add_file(self, source_id, rel_path, size, mtime, sha256, scan_id):
+        """sha256 may be None: the file is fingerprinted later, when a disc is planned."""
         self.db.execute(
             "INSERT INTO files(source_id, rel_path, size, mtime, sha256, first_seen, present, last_scan) "
             "VALUES(?, ?, ?, ?, ?, ?, 1, ?)",
@@ -209,16 +235,25 @@ class Catalog:
     def commit(self):
         self.db.commit()
 
+    def set_sha(self, file_id, sha256):
+        self.db.execute("UPDATE files SET sha256=? WHERE id=?", (sha256, file_id))
+
+    def disc_shas(self):
+        """Every sha256 already on a disc that isn't failed."""
+        return {r[0] for r in self.db.execute(_TAKEN_SHAS)}
+
     # ---- planning -------------------------------------------------------
     def pending_files(self):
-        """Present files whose content isn't on any non-failed disc; one row per sha256."""
+        """Present files not known to be on a non-failed disc; one row per sha256.
+        Files not fingerprinted yet (sha256 NULL) are always included: they may turn out to be duplicates."""
         return self.db.execute(f"""
-            SELECT f.id, s.label AS source_label, s.path AS source_path, f.rel_path, f.size, f.sha256
+            SELECT f.id, s.label AS source_label, s.path AS source_path, f.rel_path, f.size, f.mtime, f.sha256
             FROM files f JOIN sources s ON s.id = f.source_id
             WHERE f.present = 1 AND s.active = 1
-              AND f.sha256 NOT IN ({_TAKEN_SHAS})
-              AND f.id = (SELECT MIN(f3.id) FROM files f3 JOIN sources s3 ON s3.id = f3.source_id
-                          WHERE f3.sha256 = f.sha256 AND f3.present = 1 AND s3.active = 1)
+              AND (f.sha256 IS NULL OR (
+                f.sha256 NOT IN ({_TAKEN_SHAS})
+                AND f.id = (SELECT MIN(f3.id) FROM files f3 JOIN sources s3 ON s3.id = f3.source_id
+                            WHERE f3.sha256 = f.sha256 AND f3.present = 1 AND s3.active = 1)))
             ORDER BY s.label, f.rel_path
         """).fetchall()
 

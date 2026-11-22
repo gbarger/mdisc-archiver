@@ -317,24 +317,28 @@ class App:
             emit("spin")
             new, errors = scanner.scan(cat, log=lambda m: emit("log", m), cancel=self.cancel,
                                        progress=lambda text, pct: emit("status", (text, pct)))
-            emit("log", f"Scan done: {new} new or changed file(s), {errors} unreadable.")
+            emit("log", f"Scan done: {new:,} new or changed file(s), {errors} unreadable.")
         self.run_job("Scanning", job)
 
     def do_plan(self):
-        pending = self.cat.pending_files()
-        if not pending:
+        if not self.cat.pending_files():
             messagebox.showinfo("Nothing to do", "Everything is already backed up. Run Scan to look for new files.")
             return
-        chosen, used, oversized = planner.plan(pending, self.cat.usable_bytes())
-        for f in oversized:
-            self.log(f"Too big for one disc, skipped: {f['source_label']}/{f['rel_path']} ({gb(f['size'])})")
-        if not chosen:
-            messagebox.showwarning("Nothing fits", "No pending file fits on a disc.")
-            return
-        d = self.cat.create_disc(chosen, used)
-        self.log(f"Planned {d['label']}: {len(chosen):,} files, {gb(used)}. "
-                 f"{len(pending) - len(chosen) - len(oversized):,} files left for later discs.")
-        self.refresh_all()
+
+        def job(cat, emit):
+            log = lambda m: emit("log", m)
+            d, oversized, changed = planner.plan_disc(cat, log, self.cancel,
+                                                      progress=lambda text, pct: emit("status", (text, pct)))
+            for f in oversized:
+                log(f"Too big for one disc, skipped: {f['source_label']}/{f['rel_path']} ({gb(f['size'])})")
+            if changed:
+                log(f"{changed:,} file(s) changed since the last scan and were left out. Run Scan to include them.")
+            if d:
+                log(f"Planned {d['label']}: {len(cat.disc_contents(d['id'])):,} files, {gb(d['bytes_used'])}.")
+            elif not self.cancel.is_set():
+                emit("info", "Nothing to put on a disc: everything left is already backed up, too big, "
+                             "or changed since the last scan.")
+        self.run_job("Planning next disc", job)
 
     def do_cancel_plan(self):
         d = self.cat.planned_disc()
