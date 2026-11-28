@@ -97,6 +97,42 @@ def list_drives():
     return drives
 
 
+# IMAPI_MEDIA_PHYSICAL_TYPE values
+MEDIA_NAMES = {
+    1: "CD-ROM", 2: "CD-R", 3: "CD-RW", 4: "DVD-ROM", 5: "DVD-RAM", 6: "DVD+R", 7: "DVD+RW",
+    8: "DVD+R DL", 9: "DVD-R", 10: "DVD-RW", 11: "DVD-R DL", 13: "DVD+RW DL",
+    17: "BD-ROM", 18: "BD-R", 19: "BD-RE",
+}
+
+
+def media_info(drive_id):
+    """Describe the disc in the drive: {writable, blank, media_type, free_bytes, total_bytes, name}."""
+    found = []
+    run_ps(["-Action", "media", "-Drive", drive_id], lambda ev: ev.get("type") == "media" and found.append(ev))
+    info = found[0] if found else {"writable": False, "blank": False, "media_type": 0, "free_bytes": 0, "total_bytes": 0}
+    info["name"] = MEDIA_NAMES.get(info.get("media_type"), "unknown disc type")
+    return info
+
+
+def describe_media(info):
+    if not info or not info.get("writable"):
+        return "No writable disc in the drive"
+    state = "blank" if info["blank"] else "not blank"
+    return f"{info['name']}, {state}, {info['free_bytes'] / 1e9:,.1f} GB free"
+
+
+def use_disc_capacity(cat, info, log=print):
+    """If info is a blank writable disc, make its free space the capacity used for planning.
+    Returns True when the capacity came from the disc."""
+    if not info or not info.get("writable") or not info.get("blank") or info.get("free_bytes", 0) <= 0:
+        return False
+    if int(cat.get("capacity_bytes")) != info["free_bytes"]:
+        cat.set("capacity_bytes", info["free_bytes"])
+        log(f"Disc capacity set to {info['free_bytes']:,} bytes ({info['free_bytes'] / 1e9:,.1f} GB), "
+            f"measured from the blank {info['name']} in the drive.")
+    return True
+
+
 def burn(manifest, index_dir, label, drive_id, on_event):
     run_ps(["-Action", "burn", "-Drive", drive_id, "-Manifest", manifest,
             "-IndexDir", index_dir, "-Label", label], on_event)

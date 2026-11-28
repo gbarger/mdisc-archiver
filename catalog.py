@@ -4,9 +4,10 @@ import os
 import sqlite3
 from datetime import datetime
 
-# 100 GB BDXL triple-layer disc: 48,878,592 sectors x 2048 bytes.
+# Free space Windows reports on a blank 100 GB BD-R (47,305,728 sectors x 2048 bytes). Replaced by the
+# measured free space whenever a blank disc is found in the burner.
 DEFAULTS = {
-    "capacity_bytes": "100103356416",
+    "capacity_bytes": "96882130944",
     "reserve_bytes": "1500000000",
     "verify_after_burn": "1",
 }

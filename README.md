@@ -32,6 +32,8 @@ _index\README.txt
 Any disc can tell you where every file is. The newest disc has the most complete index.
 
 ## Good to know
+- **Disc capacity** is measured from the blank disc in the burner when the app starts, when you click **Check disc**, and before planning and burning. A blank 100 GB BD-R reports about 96.9 GB (Windows shows this as 90.2 GB because it counts in GiB). Without a blank disc in the drive, the last measured capacity is used. **Burn** refuses a disc that is too small for the planned disc, before anything is written.
+- **Network folders (NAS):** files are opened one at a time while the disc is written, rather than all at once, so large discs from network shares work. If a file still can't be added, the error names the file, its details and an error code.
 - **Catalog location:** `%USERPROFILE%\MDiscArchive\catalog.sqlite`. Back up this folder somewhere else too (cloud, external drive). You can use a different file with `pyw mdisc_archiver.py --catalog D:\path\catalog.sqlite`.
 - **Moved or renamed files** aren't burned again, because files are matched by content. Search shows both the current path and the path on the disc.
 - **Edited files** are burned again as a new version, at the same path, on the next disc. The old version stays listed on its original disc.

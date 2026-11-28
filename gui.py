@@ -25,6 +25,7 @@ class App:
         self.cancel = threading.Event()
         self.busy = False
         self.drives = []
+        self.media = None                         # last media_info() for the selected drive
 
         root.title("M-Disc Archiver")
         root.geometry("980x680")
@@ -36,7 +37,11 @@ class App:
         self.drive_var = tk.StringVar()
         self.drive_box = ttk.Combobox(top, textvariable=self.drive_var, state="readonly", width=55)
         self.drive_box.pack(side="left", padx=6)
+        self.drive_box.bind("<<ComboboxSelected>>", lambda _: self.check_disc())
         ttk.Button(top, text="Refresh drives", command=self.refresh_drives).pack(side="left")
+        ttk.Button(top, text="Check disc", command=self.check_disc).pack(side="left", padx=(6, 0))
+        self.media_var = tk.StringVar()
+        ttk.Label(top, textvariable=self.media_var, foreground="#444").pack(side="left", padx=(10, 0))
         self.stats_var = tk.StringVar()
         ttk.Label(top, textvariable=self.stats_var, foreground="#444").pack(side="right")
 
@@ -145,7 +150,7 @@ class App:
         nb.add(f, text="Settings")
         self.set_vars = {}
         fields = [
-            ("capacity_bytes", "Disc capacity (bytes). 100 GB BDXL = 100103356416"),
+            ("capacity_bytes", "Disc capacity (bytes). Measured from a blank disc in the burner"),
             ("reserve_bytes", "Space kept free for the index and filesystem (bytes)"),
         ]
         for i, (key, text) in enumerate(fields):
@@ -172,12 +177,15 @@ class App:
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
-    def selected_drive(self):
+    def current_drive(self):
         i = self.drive_box.current()
-        if i < 0 or i >= len(self.drives):
+        return self.drives[i] if 0 <= i < len(self.drives) else None
+
+    def selected_drive(self):
+        drive = self.current_drive()
+        if not drive:
             messagebox.showwarning("No burner", "Choose a burner drive at the top of the window first.")
-            return None
-        return self.drives[i]
+        return drive
 
     def refresh_all(self):
         s = self.cat.stats()
@@ -189,7 +197,12 @@ class App:
         if d:
             self.disc_label_var.set(d["label"])
             n = len(self.cat.disc_contents(d["id"]))
-            self.disc_info_var.set(f"{n:,} files, {gb(d['bytes_used'])}.\nWrite \"{d['label']}\" on the disc after burning.")
+            text = f"{n:,} files, {gb(d['bytes_used'])}.\nWrite \"{d['label']}\" on the disc after burning."
+            m = self.media
+            if m and m.get("writable") and m.get("blank") and d["bytes_used"] > m["free_bytes"]:
+                text += (f"\nToo big for the disc in the drive ({gb(m['free_bytes'])} free). "
+                         "Cancel the plan and plan again with this disc inserted.")
+            self.disc_info_var.set(text)
         else:
             self.disc_label_var.set("—")
             self.disc_info_var.set("No disc planned. Scan, then click 'Plan next disc'.")
@@ -271,6 +284,10 @@ class App:
                     self.drive_box["values"] = [f"{d.get('volume') or '?'}  {d.get('name', '')}" for d in payload]
                     if payload and self.drive_box.current() < 0:
                         self.drive_box.current(0)
+                elif kind == "media":
+                    self.media = payload
+                    self.media_var.set(burner.describe_media(payload))
+                    self.set_vars["capacity_bytes"].set(self.cat.get("capacity_bytes"))
                 elif kind in ("done", "error"):
                     self.busy = False
                     self.status_var.set("")
@@ -301,12 +318,35 @@ class App:
         return handle
 
     # ------------------------------------------------------------ actions
+    @staticmethod
+    def _check_media(cat, emit, drive):
+        """Read the disc in the drive and, if it's blank, use its free space as the disc capacity."""
+        log = lambda m: emit("log", m)
+        try:
+            info = burner.media_info(drive["id"])
+        except RuntimeError as e:
+            log(f"Couldn't read the disc in the drive: {e}")
+            return None
+        burner.use_disc_capacity(cat, info, log)
+        emit("media", info)
+        log("Disc in drive: " + burner.describe_media(info))
+        return info
+
     def refresh_drives(self):
+        i = max(self.drive_box.current(), 0)
+
         def job(cat, emit):
             drives = burner.list_drives()
             emit("drives", drives)
             emit("log", f"Found {len(drives)} burner(s).")
+            if drives:
+                self._check_media(cat, emit, drives[min(i, len(drives) - 1)])
         self.run_job("Looking for burners", job)
+
+    def check_disc(self):
+        drive = self.selected_drive()
+        if drive:
+            self.run_job("Checking the disc in the drive", lambda cat, emit: self._check_media(cat, emit, drive))
 
     def do_scan(self):
         if not self.cat.active_sources():
@@ -325,8 +365,14 @@ class App:
             messagebox.showinfo("Nothing to do", "Everything is already backed up. Run Scan to look for new files.")
             return
 
+        drive = self.current_drive() if burner.IS_WINDOWS else None
+
         def job(cat, emit):
             log = lambda m: emit("log", m)
+            info = self._check_media(cat, emit, drive) if drive else None
+            if not (info and info.get("writable") and info.get("blank")):
+                log(f"No blank disc in the burner, so planning for the saved capacity of "
+                    f"{gb(int(cat.get('capacity_bytes')))}. Insert a blank disc first to measure it.")
             d, oversized, changed = planner.plan_disc(cat, log, self.cancel,
                                                       progress=lambda text, pct: emit("status", (text, pct)))
             for f in oversized:
@@ -357,6 +403,14 @@ class App:
 
         def job(cat, emit):
             log = lambda m: emit("log", m)
+            info = self._check_media(cat, emit, drive)
+            if info and info.get("writable"):
+                if not info["blank"]:
+                    raise RuntimeError("The disc in the drive is not blank. Insert a blank disc.")
+                if d["bytes_used"] > info["free_bytes"]:
+                    raise RuntimeError(f"{d['label']} holds {gb(d['bytes_used'])} but the disc in the drive has only "
+                                       f"{gb(info['free_bytes'])} free. Click 'Cancel plan', then 'Plan next disc' "
+                                       "with this disc in the drive so the plan fits it.")
             manifest, index_dir = burner.prepare(cat, d, log)
             burner.burn(manifest, index_dir, d["label"], drive["id"], self.ps_event_handler(emit))
             cat.set_status(d["id"], "burned")

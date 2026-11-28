@@ -233,6 +233,20 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             burner.prepare(self.cat, d, self.log.append)
 
+    def test_blank_disc_sets_capacity(self):
+        blank = {"writable": True, "blank": True, "media_type": 18, "free_bytes": 96882130944, "name": "BD-R"}
+        self.assertTrue(burner.use_disc_capacity(self.cat, blank, self.log.append))
+        self.assertEqual(self.cat.usable_bytes(), 96882130944 - int(self.cat.get("reserve_bytes")))
+        self.assertIn("BD-R, blank, 96.9 GB free", burner.describe_media(blank))
+
+    def test_used_or_missing_disc_keeps_capacity(self):
+        before = self.cat.get("capacity_bytes")
+        used = {"writable": True, "blank": False, "media_type": 18, "free_bytes": 1000, "name": "BD-R"}
+        for info in (used, {"writable": False, "blank": False, "free_bytes": 0}, None):
+            self.assertFalse(burner.use_disc_capacity(self.cat, info, self.log.append))
+        self.assertEqual(self.cat.get("capacity_bytes"), before)
+        self.assertEqual(burner.describe_media(None), "No writable disc in the drive")
+
     def test_verify_against_exported_folder(self):
         self.scan()
         d = self.plan()

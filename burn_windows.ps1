@@ -2,6 +2,7 @@
   Burns discs with the Windows built-in IMAPI2 service. Called by burner.py; prints one JSON object per line.
 
   -Action list                                          list burner drives
+  -Action media -Drive <id>                             report the disc in the drive (type, blank, free space)
   -Action burn  -Drive <id> -Manifest <tsv> -IndexDir <dir> -Label <name>
   -Action iso   -Manifest <tsv> -IndexDir <dir> -Label <name> -Out <file.iso>
   -Action eject -Drive <id>                             eject, then try to close the tray
@@ -9,7 +10,7 @@
   The manifest has one line per file: <path on disc>\t<source file path>
 #>
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('list', 'burn', 'iso', 'eject')][string]$Action,
+    [Parameter(Mandatory = $true)][ValidateSet('list', 'media', 'burn', 'iso', 'eject')][string]$Action,
     [string]$Drive,
     [string]$Manifest,
     [string]$IndexDir,
@@ -30,16 +31,120 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 
-public static class MDiscIO {
-    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
-    static extern void SHCreateStreamOnFileEx(string pszFile, uint grfMode, uint dwAttributes,
-        bool fCreate, IStream pstmTemplate, out IStream ppstm);
+// Read-only COM IStream over a file that holds a handle only while IMAPI is reading it. A disc can hold
+// tens of thousands of files, and keeping all of them open at once fails on many network shares (NAS).
+// Size and timestamps are read once up front so Stat never touches the network, and are kept in range.
+public class LazyFileStream : IStream {
+    readonly string path;
+    readonly long length;
+    readonly System.Runtime.InteropServices.ComTypes.FILETIME ctime, mtime, atime;
+    long pos;
+    FileStream fs;
 
-    // Opens a file as a COM IStream without reading it into memory (STGM_READ | STGM_SHARE_DENY_NONE).
+    public LazyFileStream(string path) {
+        this.path = path;
+        FileInfo fi = new FileInfo(path);
+        if (!fi.Exists) throw new FileNotFoundException("File not found", path);
+        length = fi.Length;
+        DateTime m = Sane(fi.LastWriteTimeUtc, DateTime.UtcNow);
+        mtime = ToFileTime(m);
+        ctime = ToFileTime(Sane(fi.CreationTimeUtc, m));
+        atime = ToFileTime(Sane(fi.LastAccessTimeUtc, m));
+        using (Open()) { }   // fail now, not halfway through a burn, if the file can't be read
+    }
+
+    LazyFileStream(LazyFileStream o) {
+        path = o.path; length = o.length; ctime = o.ctime; mtime = o.mtime; atime = o.atime; pos = o.pos;
+    }
+
+    static DateTime Sane(DateTime t, DateTime fallback) {
+        return t.Year >= 1980 && t.Year < 2100 ? t : fallback;
+    }
+
+    static System.Runtime.InteropServices.ComTypes.FILETIME ToFileTime(DateTime t) {
+        long v = t.ToFileTimeUtc();
+        System.Runtime.InteropServices.ComTypes.FILETIME f;
+        f.dwLowDateTime = (int)(v & 0xFFFFFFFF);
+        f.dwHighDateTime = (int)(v >> 32);
+        return f;
+    }
+
+    FileStream Open() {
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+                              1 << 20, FileOptions.SequentialScan);
+    }
+
+    void Close() {
+        if (fs != null) { fs.Dispose(); fs = null; }
+    }
+
+    public void Read(byte[] pv, int cb, IntPtr pcbRead) {
+        int total = 0;
+        if (pos < length && cb > 0) {
+            if (fs == null) fs = Open();
+            if (fs.Position != pos) fs.Position = pos;
+            while (total < cb) {
+                int n = fs.Read(pv, total, cb - total);
+                if (n <= 0) break;
+                total += n;
+            }
+            pos += total;
+        }
+        if (pos >= length || total < cb) Close();
+        if (pcbRead != IntPtr.Zero) Marshal.WriteInt32(pcbRead, total);
+    }
+
+    public void Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition) {
+        long p = dwOrigin == 0 ? dlibMove : dwOrigin == 1 ? pos + dlibMove : length + dlibMove;
+        if (p < 0) throw new COMException("Seek before start of file", unchecked((int)0x80030019));  // STG_E_SEEKERROR
+        pos = p;
+        if (plibNewPosition != IntPtr.Zero) Marshal.WriteInt64(plibNewPosition, pos);
+    }
+
+    public void Stat(out System.Runtime.InteropServices.ComTypes.STATSTG s, int grfStatFlag) {
+        s = new System.Runtime.InteropServices.ComTypes.STATSTG();
+        s.type = 2;   // STGTY_STREAM
+        s.cbSize = length;
+        s.mtime = mtime; s.ctime = ctime; s.atime = atime;
+        s.pwcsName = (grfStatFlag & 1) != 0 ? null : Path.GetFileName(path);   // 1 = STATFLAG_NONAME
+    }
+
+    public void Clone(out IStream ppstm) { ppstm = new LazyFileStream(this); }
+
+    public void CopyTo(IStream pstm, long cb, IntPtr pcbRead, IntPtr pcbWritten) {
+        byte[] buf = new byte[1 << 20];
+        long done = 0;
+        IntPtr pn = Marshal.AllocHGlobal(sizeof(int));
+        try {
+            while (done < cb) {
+                Read(buf, (int)Math.Min(buf.Length, cb - done), pn);
+                int n = Marshal.ReadInt32(pn);
+                if (n <= 0) break;
+                pstm.Write(buf, n, IntPtr.Zero);
+                done += n;
+            }
+        } finally {
+            Marshal.FreeHGlobal(pn);
+        }
+        if (pcbRead != IntPtr.Zero) Marshal.WriteInt64(pcbRead, done);
+        if (pcbWritten != IntPtr.Zero) Marshal.WriteInt64(pcbWritten, done);
+    }
+
+    public void Commit(int grfCommitFlags) { }
+    public void Revert() { }
+    public void Write(byte[] pv, int cb, IntPtr pcbWritten) { throw new COMException("Read-only", unchecked((int)0x80030005)); }
+    public void SetSize(long libNewSize) { throw new COMException("Read-only", unchecked((int)0x80030005)); }
+    public void LockRegion(long libOffset, long cb, int dwLockType) { throw new COMException("Not supported", unchecked((int)0x80030001)); }
+    public void UnlockRegion(long libOffset, long cb, int dwLockType) { throw new COMException("Not supported", unchecked((int)0x80030001)); }
+}
+
+public static class MDiscIO {
+    // Opens a file as a COM IStream without reading it into memory. Long paths get the \\?\ prefix.
     public static object OpenRead(string path) {
-        IStream s;
-        SHCreateStreamOnFileEx(path, 0x40, 0x80, false, null, out s);
-        return s;
+        if (path.Length >= 248 && !path.StartsWith(@"\\?\")) {
+            path = path.StartsWith(@"\\") ? @"\\?\UNC\" + path.Substring(2) : @"\\?\" + path;
+        }
+        return new LazyFileStream(path);
     }
 
     // Copies an IMAPI image stream to a file, printing progress as JSON lines.
@@ -80,6 +185,41 @@ function Get-Recorder($id) {
     return $r
 }
 
+function Describe-Error($err) {
+    # The innermost exception's message, plus its HRESULT so IMAPI errors can be looked up.
+    $e = $err.Exception
+    while ($e.InnerException) { $e = $e.InnerException }
+    return ("{0} (error 0x{1:X8})" -f $e.Message.Trim(), $e.HResult)
+}
+
+function Describe-File($path) {
+    try {
+        $f = Get-Item -LiteralPath $path -Force
+        return ("File details: {0:N0} bytes, attributes {1}, modified {2:u}, created {3:u}" -f
+                $f.Length, $f.Attributes, $f.LastWriteTimeUtc, $f.CreationTimeUtc)
+    } catch {
+        return ''
+    }
+}
+
+function Get-MediaInfo($id) {
+    # Reports the disc in the drive: whether it can be written, whether it's blank, and its free space.
+    $recorder = Get-Recorder $id
+    $fmt = New-Object -ComObject IMAPI2.MsftDiscFormat2Data
+    $info = @{ type = 'media'; writable = $false; blank = $false; media_type = 0; free_bytes = 0; total_bytes = 0 }
+    if (-not $fmt.IsRecorderSupported($recorder)) { return $info }
+    try { $present = $fmt.IsCurrentMediaSupported($recorder) } catch { $present = $false }
+    if (-not $present) { return $info }
+    $fmt.Recorder = $recorder
+    $fmt.ClientName = 'MDiscArchiver'
+    $info.writable = $true
+    $info.media_type = [int]$fmt.CurrentPhysicalMediaType
+    $info.blank = [bool]$fmt.MediaHeuristicallyBlank
+    $info.free_bytes = [long]$fmt.FreeSectorsOnMedia * 2048
+    $info.total_bytes = [long]$fmt.TotalSectorsOnMedia * 2048
+    return $info
+}
+
 function New-Image($recorder) {
     $fs = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
     if ($recorder) { $fs.ChooseImageDefaults($recorder) } else { $fs.FreeMediaBlocks = 0 }  # 0 = no size limit
@@ -107,9 +247,14 @@ function New-Image($recorder) {
         }
 
         try {
-            $root.AddFile($dest, [MDiscIO]::OpenRead($src))
+            $stream = [MDiscIO]::OpenRead($src)
         } catch {
-            throw "Could not add '$src': $($_.Exception.Message)"
+            throw "Could not open '$src': $(Describe-Error $_)"
+        }
+        try {
+            $root.AddFile($dest, $stream)
+        } catch {
+            throw "Could not add '$src' to the disc image as '$dest': $(Describe-Error $_). $(Describe-File $src)"
         }
         $i++
         if ($i % 250 -eq 0 -or $i -eq $total) {
@@ -131,6 +276,9 @@ try {
                 Emit @{ type = 'drive'; id = $id; volume = $(if ($vols.Count) { [string]$vols[0] } else { '' });
                         name = ("{0} {1}" -f $r.VendorId.Trim(), $r.ProductId.Trim()) }
             }
+        }
+        'media' {
+            Emit (Get-MediaInfo $Drive)
         }
         'burn' {
             $recorder = Get-Recorder $Drive
