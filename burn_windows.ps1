@@ -36,13 +36,17 @@ using System.Runtime.InteropServices.ComTypes;
 // Size and timestamps are read once up front so Stat never touches the network, and are kept in range.
 public class LazyFileStream : IStream {
     readonly string path;
+    readonly string name;     // path on the disc, shown in progress messages
     readonly long length;
     readonly System.Runtime.InteropServices.ComTypes.FILETIME ctime, mtime, atime;
     long pos;
     FileStream fs;
 
-    public LazyFileStream(string path) {
+    public long Length { get { return length; } }
+
+    public LazyFileStream(string path, string name) {
         this.path = path;
+        this.name = name;
         FileInfo fi = new FileInfo(path);
         if (!fi.Exists) throw new FileNotFoundException("File not found", path);
         length = fi.Length;
@@ -54,7 +58,7 @@ public class LazyFileStream : IStream {
     }
 
     LazyFileStream(LazyFileStream o) {
-        path = o.path; length = o.length; ctime = o.ctime; mtime = o.mtime; atime = o.atime; pos = o.pos;
+        path = o.path; name = o.name; length = o.length; ctime = o.ctime; mtime = o.mtime; atime = o.atime; pos = o.pos;
     }
 
     static DateTime Sane(DateTime t, DateTime fallback) {
@@ -89,6 +93,7 @@ public class LazyFileStream : IStream {
                 total += n;
             }
             pos += total;
+            MDiscIO.Progress(name, length, total);
         }
         if (pos >= length || total < cb) Close();
         if (pcbRead != IntPtr.Zero) Marshal.WriteInt32(pcbRead, total);
@@ -140,11 +145,65 @@ public class LazyFileStream : IStream {
 
 public static class MDiscIO {
     // Opens a file as a COM IStream without reading it into memory. Long paths get the \\?\ prefix.
-    public static object OpenRead(string path) {
+    public static object OpenRead(string path, string name) {
         if (path.Length >= 248 && !path.StartsWith(@"\\?\")) {
             path = path.StartsWith(@"\\") ? @"\\?\UNC\" + path.Substring(2) : @"\\?\" + path;
         }
-        return new LazyFileStream(path);
+        return new LazyFileStream(path, name);
+    }
+
+    // Write progress. While a disc is written, IMAPI pulls each file's bytes through LazyFileStream, so the
+    // bytes read are the bytes going to the disc (give or take IMAPI's small buffer). IMAPI reads small
+    // files into memory earlier, while the image is built; StartReporting leaves those out of the total.
+    public static long Total;       // bytes in all the files of the manifest
+    static bool reporting;
+    static long done, lastWriteMs, lastFileMs = -100000;
+    static string lastFile;
+    static bool finished;
+    static readonly object gate = new object();
+    static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+
+    public static void StartReporting() {
+        lock (gate) {
+            Total -= done;
+            done = 0;
+            reporting = true;
+        }
+    }
+
+    public static void Progress(string name, long size, int n) {
+        lock (gate) {
+            done += n;
+            if (!reporting) return;
+            long ms = clock.ElapsedMilliseconds;
+            // Name each file as it starts. Small files come thick and fast, so those are listed at most
+            // once a second; anything over 50 MB is always listed.
+            if (name != lastFile) {
+                lastFile = name;
+                if (size >= 50 * 1024 * 1024 || ms - lastFileMs >= 1000) {
+                    lastFileMs = ms;
+                    Console.Out.WriteLine("{\"type\":\"file\",\"file\":" + Json(name) + ",\"size\":" + size + "}");
+                }
+            }
+            bool end = done >= Total;
+            if ((end && !finished) || (!end && ms - lastWriteMs >= 500)) {
+                lastWriteMs = ms;
+                finished = end;
+                Console.Out.WriteLine("{\"type\":\"write\",\"done\":" + Math.Min(done, Total) + ",\"total\":" + Total
+                                      + ",\"file\":" + Json(name) + "}");
+            }
+            Console.Out.Flush();
+        }
+    }
+
+    static string Json(string s) {
+        System.Text.StringBuilder b = new System.Text.StringBuilder("\"");
+        foreach (char c in s) {
+            if (c == '"' || c == '\\') b.Append('\\').Append(c);
+            else if (c < ' ') b.AppendFormat("\\u{0:x4}", (int)c);
+            else b.Append(c);
+        }
+        return b.Append('"').ToString();
     }
 
     // Copies an IMAPI image stream to a file, printing progress as JSON lines.
@@ -247,7 +306,8 @@ function New-Image($recorder) {
         }
 
         try {
-            $stream = [MDiscIO]::OpenRead($src)
+            $stream = [MDiscIO]::OpenRead($src, $dest.Replace('\', '/'))
+            [MDiscIO]::Total += $stream.Length
         } catch {
             throw "Could not open '$src': $(Describe-Error $_)"
         }
@@ -299,6 +359,7 @@ try {
             }
             $fmt.ForceMediaToBeClosed = $true
             Emit @{ type = 'phase'; spin = $true; msg = ("Writing {0:N1} GB to disc. This can take an hour or more; do not unplug the drive." -f ($result.TotalBlocks * 2048 / 1e9)) }
+            [MDiscIO]::StartReporting()
             $fmt.Write($result.ImageStream)
             Emit @{ type = 'log'; msg = 'Write finished.' }
         }

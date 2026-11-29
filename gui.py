@@ -3,6 +3,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -349,10 +350,30 @@ class App:
         self.root.after(100, self.poll)
 
     @staticmethod
-    def ps_event_handler(emit):
+    def ps_event_handler(emit, label="disc"):
+        first = {}      # time and byte count of the first "write" event, for the speed
+
         def handle(ev):
             t = ev.get("type")
-            if t == "progress":
+            if t == "write":
+                done, total = ev["done"], max(ev["total"], 1)
+                now = time.monotonic()
+                first.setdefault("t", now)
+                first.setdefault("done", done)
+                if done >= total:
+                    emit("log", "All files written. Finishing the disc; this can take a few minutes. "
+                                "Do not unplug the drive.")
+                    emit("status", (f"Finishing {label} ...", None))
+                    return
+                rate = (done - first["done"]) / max(now - first["t"], 0.001)
+                left = f", about {scanner._fmt_time((total - done) / rate)} left" if rate > 0 else ""
+                emit("status", (f"Writing {label}: {done / 1e9:,.1f} of {total / 1e9:,.1f} GB, "
+                                f"{rate / 1e6:,.1f} MB/s{left}   |   {ev.get('file', '')}", 100 * done / total))
+            elif t == "file":
+                size = ev.get("size", 0)
+                emit("log", f"  Writing {ev.get('file', '')} "
+                            f"({gb(size) if size >= 1e8 else f'{size / 1e6:,.1f} MB'})")
+            elif t == "progress":
                 emit("progress", ev.get("pct", 0))
             elif t == "stage":
                 emit("progress", ev["done"] * 100 // max(ev["total"], 1))
@@ -459,7 +480,7 @@ class App:
                                        f"{gb(info['free_bytes'])} free. Click 'Cancel plan', then 'Plan next disc' "
                                        "with this disc in the drive so the plan fits it.")
             manifest, index_dir = burner.prepare(cat, d, log)
-            burner.burn(manifest, index_dir, d["label"], drive["id"], self.ps_event_handler(emit))
+            burner.burn(manifest, index_dir, d["label"], drive["id"], self.ps_event_handler(emit, d["label"]))
             cat.set_status(d["id"], "burned")
             cat.export_csv(os.path.join(os.path.dirname(cat.path), "catalog.csv"))
             log(f"{d['label']} burned. Write \"{d['label']}\" on the disc.")

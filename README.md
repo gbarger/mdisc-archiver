@@ -15,7 +15,7 @@ Burning uses Windows' built-in IMAPI2 burning service through `burn_windows.ps1`
 1. **Sources tab:** add your folders.
 2. **Archive tab → 1. Scan:** lists your folders and finds new or changed files. It doesn't read file contents, so it takes seconds even for a large library.
 3. **2. Plan next disc:** fills the next disc (`MD-0001`, `MD-0002`, …) with files that aren't backed up yet. It fingerprints (SHA-256) only the files picked for that disc, about 100 GB, which takes roughly 10–30 minutes depending on your drive. Files whose content is already on a disc (moved, renamed or copied) are skipped and the space goes to other files. If you cancel, the fingerprints done so far are kept.
-4. **3. Burn disc:** insert a blank disc and confirm. Burning 100 GB can take an hour or more.
+4. **3. Burn disc:** insert a blank disc and confirm. Burning 100 GB can take an hour or more. The status line shows how much has been written, the speed, the time left and the file being written; the log lists the files as they go on the disc.
 5. **4. Verify:** by default this runs automatically after a burn. It reads every file back and checks its checksum. A full 100 GB disc takes about an hour, because the drive has to read the whole disc; the status line shows the speed and time left.
 6. Write the disc number (e.g. `MD-0001`) on the disc with a disc-safe marker.
 
