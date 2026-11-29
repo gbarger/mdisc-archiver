@@ -16,7 +16,7 @@ Burning uses Windows' built-in IMAPI2 burning service through `burn_windows.ps1`
 2. **Archive tab → 1. Scan:** lists your folders and finds new or changed files. It doesn't read file contents, so it takes seconds even for a large library.
 3. **2. Plan next disc:** fills the next disc (`MD-0001`, `MD-0002`, …) with files that aren't backed up yet. It fingerprints (SHA-256) only the files picked for that disc, about 100 GB, which takes roughly 10–30 minutes depending on your drive. Files whose content is already on a disc (moved, renamed or copied) are skipped and the space goes to other files. If you cancel, the fingerprints done so far are kept.
 4. **3. Burn disc:** insert a blank disc and confirm. Burning 100 GB can take an hour or more.
-5. **4. Verify:** by default this runs automatically after a burn. It reads every file back and checks its checksum.
+5. **4. Verify:** by default this runs automatically after a burn. It reads every file back and checks its checksum. A full 100 GB disc takes about an hour, because the drive has to read the whole disc; the status line shows the speed and time left.
 6. Write the disc number (e.g. `MD-0001`) on the disc with a disc-safe marker.
 
 Repeat whenever you add files. **Search tab** tells you which disc holds a file, with no disc inserted.
@@ -42,12 +42,21 @@ Any disc can tell you where every file is. The newest disc has the most complete
 - **Ignored files:** Settings tab → **Edit ignore list…** opens `ignore.txt` (next to the catalog), one pattern per line. It comes preloaded with common Windows, Mac and NAS clutter (`Thumbs.db`, `desktop.ini`, `.DS_Store`, `._*`, `@eaDir`, …). Matching ignores upper/lower case. Files that were already scanned but now match the list are dropped from "not yet backed up" on the next full scan.
 
 ## Restoring everything
-Every file is stored as `<folder name>\<path inside that folder>`, so the folder structure is the same as on your computer. To rebuild your library, copy the discs into one folder in order, oldest (`MD-0001`) first, and let newer files overwrite older ones. That way edited files end up as their latest version. A few things to know:
-- A file that was **moved or renamed** after it was burned is at its old location, because it wasn't burned again.
-- **Duplicate copies** of a file are burned once, at the first path.
-- **Deleted files** come back.
+Use the **Restore tab**: choose a folder to restore into and click **Start restore**. The app asks for each disc in turn and rebuilds your library as the catalog last saw it:
+- Every file comes back as `<folder name>/<path inside that folder>`, the same layout as on your computer.
+- A file that was **moved or renamed** after it was burned comes back at its current location.
+- An **edited file** comes back as its latest version.
+- **Duplicate copies** come back at every path, although they were burned once.
+- **Deleted files** are left out. Tick "Also restore files that were deleted" to bring them back too.
+- Every file is checked against its checksum while it is copied. Files already in the destination are never overwritten, so a restore can be stopped and continued later.
 
-The full catalog on the newest disc (`_index\catalog.sqlite`) records the current path of every file, if you need to sort those out.
+**Preview** shows how many files and which discs are needed. Files that were never burned can't be restored and are counted separately.
+
+**On a new or wiped computer** (no catalog): install the app, insert your newest disc, and choose "The catalog on the disc in the drive". The app copies the catalog from the disc and restores from that. It reflects your library as it was when that disc was burned.
+
+Without the app, every disc is still plain files and folders: copy the discs into one folder in order, oldest (`MD-0001`) first, and let newer files overwrite older ones. Done that way, moved files end up at their old location and deleted files come back.
+
+**How deleted files are tracked:** when a scan finishes and a file is no longer in its folder, the catalog marks it deleted. An edited file is not "deleted"; its old version is just replaced. If a whole source folder suddenly looks empty (an unplugged drive or unmounted share), nothing is marked deleted and the scan warns you instead. Search shows deleted files as "(deleted)".
 
 ## First-time test (recommended)
 IMAPI2 support for 100 GB BDXL media varies by drive, so test before archiving your whole library:

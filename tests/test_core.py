@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import burner  # noqa: E402
 import planner  # noqa: E402
+import restore  # noqa: E402
 import scanner  # noqa: E402
 from catalog import Catalog  # noqa: E402
 
@@ -246,6 +247,126 @@ class CoreTests(unittest.TestCase):
             self.assertFalse(burner.use_disc_capacity(self.cat, info, self.log.append))
         self.assertEqual(self.cat.get("capacity_bytes"), before)
         self.assertEqual(burner.describe_media(None), "No writable disc in the drive")
+
+    # ---- deleted files and restore ----
+    def flags(self, rel):
+        return [(r["present"], r["is_deleted"]) for r in self.cat.db.execute(
+            "SELECT present, is_deleted FROM files WHERE rel_path=? ORDER BY id", (rel,))]
+
+    def burn_to_folder(self):
+        """Plan a disc and 'burn' it into tmp/discs/<label>, which then reads like the real disc."""
+        d = self.plan()
+        _, index_dir = burner.prepare(self.cat, d, self.log.append)
+        burner.export_folder(self.cat, d, index_dir, os.path.join(self.tmp, "discs"), self.log.append)
+        self.cat.set_status(d["id"], "burned")
+        return d
+
+    def restore(self, **kw):
+        dest = os.path.join(self.tmp, "restored")
+        s = restore.run(self.cat, dest, lambda label: os.path.join(self.tmp, "discs", label),
+                        log=self.log.append, **kw)
+        found = set()
+        for top, _, names in os.walk(dest):
+            found.update(os.path.relpath(os.path.join(top, n), dest).replace("\\", "/") for n in names)
+        return s, found
+
+    def test_old_catalog_gets_is_deleted_with_nothing_deleted(self):
+        self.scan()
+        self.cat.db.execute("ALTER TABLE files DROP COLUMN is_deleted")
+        self.cat.commit()
+        self.cat.close()
+        self.cat = Catalog(self.cat.path)
+        self.assertEqual({r[0] for r in self.cat.db.execute("SELECT is_deleted FROM files")}, {0})
+
+    def test_deleted_edited_and_returning_files(self):
+        self.scan()
+        a, b = os.path.join(self.lib, "2024", "a.jpg"), os.path.join(self.lib, "2024", "b.jpg")
+        os.remove(a)
+        write(b, b"edited" * 2000)
+        os.utime(b, (2_000_000_000, 2_000_000_000))
+        self.scan()
+        self.assertEqual(self.flags("2024/a.jpg"), [(0, 1)])               # gone: deleted
+        self.assertEqual(self.flags("2024/b.jpg"), [(0, 0), (1, 0)])       # edited: old version isn't "deleted"
+        write(a, b"a" * 5000)
+        self.scan()
+        self.assertEqual(self.flags("2024/a.jpg")[-1], (1, 0))             # came back
+        self.assertNotIn(1, [d for _, d in self.flags("2024/a.jpg")])
+
+    def test_empty_source_is_not_treated_as_deleted(self):
+        self.scan()
+        shutil.rmtree(self.lib)
+        os.makedirs(self.lib)
+        self.scan()
+        self.assertEqual(self.cat.db.execute("SELECT COUNT(*) FROM files WHERE is_deleted=1").fetchone()[0], 0)
+        self.assertTrue(any("looks empty" in m for m in self.log))
+
+    def test_restore_rebuilds_current_library(self):
+        self.scan()
+        self.burn_to_folder()
+        a = os.path.join(self.lib, "2024", "a.jpg")
+        shutil.move(a, os.path.join(self.lib, "a_moved.jpg"))              # moved after burning
+        os.remove(os.path.join(self.lib, "2025", "c.mp4"))                 # deleted after burning
+        b = os.path.join(self.lib, "2024", "b.jpg")
+        write(b, b"edited" * 2000)                                         # edited after burning
+        os.utime(b, (2_000_000_000, 2_000_000_000))
+        self.scan()
+        self.burn_to_folder()                                              # MD-0002: new b.jpg; a_moved is a dupe
+        s, found = self.restore()
+        self.assertEqual(found, {"Photos/a_moved.jpg", "Photos/2024/b.jpg"})
+        self.assertEqual((s["restored"], s["problems"], s["not_backed_up"]), (2, [], []))
+        out = os.path.join(self.tmp, "restored", "Photos")
+        self.assertEqual(open(os.path.join(out, "2024", "b.jpg"), "rb").read(), b"edited" * 2000)
+        self.assertEqual(int(os.stat(os.path.join(out, "2024", "b.jpg")).st_mtime), 2_000_000_000)
+        self.assertEqual(open(os.path.join(out, "a_moved.jpg"), "rb").read(), b"a" * 5000)
+        self.assertEqual(restore.preview(self.cat)["discs"], ["MD-0001", "MD-0002"])
+
+        s, found = self.restore(include_deleted=True)                      # second run: resume + deleted files
+        self.assertEqual(found, {"Photos/a_moved.jpg", "Photos/2024/b.jpg", "Photos/2024/a.jpg",
+                                 "Photos/2025/c.mp4"})
+        self.assertEqual((s["restored"], s["already_there"]), (2, 2))
+
+    def test_restore_from_the_catalog_on_a_disc(self):
+        self.scan()
+        self.burn_to_folder()
+        os.remove(os.path.join(self.lib, "2024", "a.jpg"))                 # deleted after the last disc was burned
+        self.scan()
+        disc = os.path.join(self.tmp, "discs", "MD-0001")
+        path, label = burner.copy_disc_catalog(disc, os.path.join(self.tmp, "newpc"))
+        self.assertEqual(label, "MD-0001")
+        disc_cat = Catalog(path)                                           # knows nothing about the deletion
+        try:
+            p = restore.preview(disc_cat)
+            self.assertEqual((p["files"], p["discs"], p["not_backed_up"]), (3, ["MD-0001"], 0))
+            s = restore.run(disc_cat, os.path.join(self.tmp, "restored"), lambda _: disc, log=self.log.append)
+            self.assertEqual((s["restored"], s["problems"]), (3, []))
+        finally:
+            disc_cat.close()
+        self.assertEqual(restore.preview(self.cat)["files"], 2)            # this computer's catalog does
+        with self.assertRaises(RuntimeError):
+            burner.copy_disc_catalog(self.lib, self.tmp)                   # not a disc
+
+    def test_restore_reports_damage_and_keeps_existing_files(self):
+        self.scan()
+        self.burn_to_folder()
+        write(os.path.join(self.tmp, "discs", "MD-0001", "Photos", "2024", "a.jpg"), b"x" * 5000)   # bit rot
+        write(os.path.join(self.tmp, "restored", "Photos", "2024", "b.jpg"), b"mine")               # in the way
+        write(os.path.join(self.lib, "new.jpg"), b"never burned")
+        self.scan()
+        s, found = self.restore()
+        self.assertEqual(found, {"Photos/2025/c.mp4", "Photos/2024/b.jpg"})
+        self.assertEqual(open(os.path.join(self.tmp, "restored", "Photos", "2024", "b.jpg"), "rb").read(), b"mine")
+        self.assertEqual(len(s["problems"]), 2)
+        self.assertEqual(s["not_backed_up"], ["Photos/new.jpg"])
+
+    def test_verify_reports_progress_in_bytes(self):
+        self.scan()
+        d = self.burn_to_folder()
+        seen = []
+        out = os.path.join(self.tmp, "discs", d["label"])
+        self.assertEqual(burner.verify(self.cat, self.cat.disc(d["id"]), out, self.log.append,
+                                       progress=lambda text, pct: seen.append((text, pct))), [])
+        self.assertEqual(seen[-1][1], 100)
+        self.assertIn("Verifying MD-0001", seen[-1][0])
 
     def test_verify_against_exported_folder(self):
         self.scan()

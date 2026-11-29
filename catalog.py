@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS files(
     first_seen TEXT NOT NULL,
     present INTEGER NOT NULL DEFAULT 1,
     last_scan INTEGER NOT NULL DEFAULT 0,
+    is_deleted INTEGER NOT NULL DEFAULT 0,  -- 1 = this path is gone from its source folder (not just edited)
     UNIQUE(source_id, rel_path, size, mtime)
 );
 CREATE INDEX IF NOT EXISTS files_sha ON files(sha256);
@@ -115,6 +116,7 @@ class Catalog:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
         self._allow_null_sha()
+        self._add_is_deleted()
         self.db.commit()
 
     def _allow_null_sha(self):
@@ -129,8 +131,8 @@ class Catalog:
             self.db.executescript(
                 "BEGIN;"
                 + files_sql.replace("IF NOT EXISTS files(", "files_new(")
-                + "INSERT INTO files_new SELECT id, source_id, rel_path, size, mtime, sha256, first_seen, present,"
-                  " last_scan FROM files;"
+                + "INSERT INTO files_new(id, source_id, rel_path, size, mtime, sha256, first_seen, present, last_scan)"
+                  " SELECT id, source_id, rel_path, size, mtime, sha256, first_seen, present, last_scan FROM files;"
                   "DROP TABLE files;"
                   "ALTER TABLE files_new RENAME TO files;"
                   "CREATE INDEX files_sha ON files(sha256);"
@@ -140,6 +142,11 @@ class Catalog:
             raise
         finally:
             self.db.execute("PRAGMA foreign_keys=ON")
+
+    def _add_is_deleted(self):
+        """Catalogs made before deleted files were tracked: add the flag, with nothing marked deleted."""
+        if not any(r["name"] == "is_deleted" for r in self.db.execute("PRAGMA table_info(files)")):
+            self.db.execute("ALTER TABLE files ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
 
     def close(self):
         self.db.close()
@@ -227,11 +234,19 @@ class Catalog:
         )
 
     def finish_source_scan(self, source_id, scan_id):
-        """After a complete walk, anything not seen this scan is gone or changed."""
-        self.db.execute(
-            "UPDATE files SET present = (last_scan = ?) WHERE source_id=?", (scan_id, source_id)
-        )
+        """After a complete walk, anything not seen this scan is gone or changed. It counts as deleted
+        only if no version of that path was seen: an edited file's old version is not deleted."""
+        self.db.execute("""
+            UPDATE files SET present = (last_scan = ?),
+                is_deleted = (last_scan != ? AND NOT EXISTS (
+                    SELECT 1 FROM files g WHERE g.source_id = files.source_id
+                      AND g.rel_path = files.rel_path AND g.last_scan = ?))
+            WHERE source_id=?""", (scan_id, scan_id, scan_id, source_id))
         self.db.commit()
+
+    def present_count(self, source_id):
+        return self.db.execute("SELECT COUNT(*) FROM files WHERE source_id=? AND present=1",
+                               (source_id,)).fetchone()[0]
 
     def commit(self):
         self.db.commit()
@@ -306,6 +321,30 @@ class Catalog:
             self.db.execute("UPDATE discs SET status=? WHERE id=?", (status, disc_id))
         self.db.commit()
 
+    # ---- restoring ------------------------------------------------------
+    def restore_candidates(self, include_deleted=False):
+        """File versions that restore could bring back, oldest first: everything currently in the
+        library, plus (if asked) every version of paths that were deleted."""
+        return self.db.execute("""
+            SELECT f.id, s.label AS source_label, f.rel_path, f.size, f.mtime, f.sha256, f.is_deleted
+            FROM files f JOIN sources s ON s.id = f.source_id
+            WHERE f.present = 1 OR (? AND f.is_deleted = 1)
+            ORDER BY f.id
+        """, (1 if include_deleted else 0,)).fetchall()
+
+    def disc_copies(self):
+        """sha256 -> (disc id, disc label, path on disc) for the best copy on a burned or verified disc:
+        verified discs first, then the lowest disc number."""
+        best = {}
+        for r in self.db.execute("""
+            SELECT f.sha256, d.id, d.label, df.disc_path
+            FROM disc_files df JOIN discs d ON d.id = df.disc_id JOIN files f ON f.id = df.file_id
+            WHERE d.status IN ('burned', 'verified') AND f.sha256 IS NOT NULL
+            ORDER BY (d.status = 'verified') DESC, d.id
+        """):
+            best.setdefault(r["sha256"], (r["id"], r["label"], r["disc_path"]))
+        return best
+
     # ---- reporting ------------------------------------------------------
     def stats(self):
         archived = self.db.execute("""
@@ -326,7 +365,7 @@ class Catalog:
     def search(self, term, limit=2000):
         like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         return self.db.execute("""
-            SELECT s.label || '/' || f.rel_path AS path, f.size, f.present,
+            SELECT s.label || '/' || f.rel_path AS path, f.size, f.present, f.is_deleted,
                    x.label AS disc_label, x.disc_path, x.status AS disc_status
             FROM files f JOIN sources s ON s.id = f.source_id
             LEFT JOIN (

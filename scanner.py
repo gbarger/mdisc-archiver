@@ -14,19 +14,43 @@ COMMIT_EVERY = 2.0      # seconds between commits while hashing
 CLOUD_ONLY = 0x00400000 | 0x00040000 | 0x00001000   # RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE
 
 
-def sha256_file(path, cancel=None, on_chunk=None):
+def sha256_file(path, cancel=None, on_chunk=None, chunk=1024 * 1024):
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
+    with open(path, "rb", buffering=0) as fh:
         while True:
             if cancel and cancel.is_set():
                 raise InterruptedError("cancelled")
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
+            data = fh.read(chunk)
+            if not data:
                 break
-            h.update(chunk)
+            h.update(data)
             if on_chunk:
-                on_chunk(len(chunk))
+                on_chunk(len(data))
     return h.hexdigest()
+
+
+class Meter:
+    """Counts bytes for a long job and reports "x of y GB, speed, time left" a few times per second."""
+
+    def __init__(self, what, total, progress):
+        self.what, self.total, self.progress = what, max(total, 1), progress
+        self.done = 0
+        self.started = self.last = time.monotonic()
+
+    def add(self, n):
+        self.done += n
+        now = time.monotonic()
+        if now - self.last > REPORT_EVERY:
+            self.last = now
+            self.report()
+
+    def report(self):
+        if not self.progress:
+            return
+        rate = self.done / max(time.monotonic() - self.started, 0.001)
+        left = f", about {_fmt_time((self.total - self.done) / rate)} left" if rate > 0 and self.done < self.total else ""
+        self.progress(f"{self.what}: {self.done / 1e9:,.1f} of {self.total / 1e9:,.1f} GB, "
+                      f"{rate / 1e6:,.1f} MB/s{left}", min(100 * self.done / self.total, 100))
 
 
 def _excluded(name, patterns):
@@ -146,7 +170,7 @@ def scan(cat, log=print, cancel=None, progress=None):
             log(f"Source not found, skipped: {src['path']}")
             continue
         log(f"Listing {src['path']} ...")
-        sources.append(src)
+        before = checked
         for rel, entry in _walk(src["path"], patterns, cancel, error):
             try:
                 st = entry.stat()
@@ -164,6 +188,12 @@ def scan(cat, log=print, cancel=None, progress=None):
             if time.monotonic() - last > REPORT_EVERY:
                 last = time.monotonic()
                 progress(f"Listing files: {checked:,} found, {new_count:,} new or changed", None)
+        if checked == before and cat.present_count(src["id"]):
+            # An unplugged drive or an unmounted share looks like an empty folder. Don't call that "deleted".
+            log(f"  WARNING: {src['path']} looks empty, but it had files before. Nothing was marked as deleted. "
+                "If you really emptied it, remove it on the Sources tab.")
+        else:
+            sources.append(src)
     cat.commit()
     if cancel and cancel.is_set():
         log("Scan cancelled. New files found so far are saved; run Scan again to finish.")

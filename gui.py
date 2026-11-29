@@ -8,6 +8,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import burner
 import planner
+import restore
 import scanner
 from catalog import Catalog
 
@@ -51,6 +52,7 @@ class App:
         self._build_search(nb)
         self._build_discs(nb)
         self._build_sources(nb)
+        self._build_restore(nb)
         self._build_settings(nb)
 
         self.status_var = tk.StringVar()
@@ -145,6 +147,47 @@ class App:
         ttk.Button(row, text="Add folder…", command=self.do_add_source).pack(side="left")
         ttk.Button(row, text="Remove selected", command=self.do_remove_source).pack(side="left", padx=6)
 
+    def _build_restore(self, nb):
+        f = ttk.Frame(nb, padding=10)
+        nb.add(f, text="Restore")
+        ttk.Label(f, justify="left", wraplength=900, text=(
+            "Rebuild your library from the discs. Every file comes back at its current place in your folders, "
+            "as its latest version, and is checked against its checksum while it is copied. "
+            "Files that are already in the destination are never overwritten, so you can stop and continue later."
+        )).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+
+        ttk.Label(f, text="Catalog to use:").grid(row=1, column=0, sticky="nw", pady=4)
+        self.restore_from_var = tk.StringVar(value="local")
+        box = ttk.Frame(f)
+        box.grid(row=1, column=1, columnspan=2, sticky="w", padx=8)
+        ttk.Radiobutton(box, text="This computer's catalog", variable=self.restore_from_var,
+                        value="local").pack(anchor="w")
+        ttk.Radiobutton(box, text="The catalog on the disc in the drive (insert your newest disc first)",
+                        variable=self.restore_from_var, value="disc").pack(anchor="w")
+
+        ttk.Label(f, text="Restore into folder:").grid(row=2, column=0, sticky="w", pady=4)
+        self.restore_dest_var = tk.StringVar()
+        pick = ttk.Frame(f)
+        pick.grid(row=2, column=1, columnspan=2, sticky="w", padx=8)
+        ttk.Entry(pick, textvariable=self.restore_dest_var, width=70).pack(side="left")
+        ttk.Button(pick, text="Browse…", command=self.pick_restore_dest).pack(side="left", padx=6)
+        f.columnconfigure(2, weight=1)      # spare width goes to the right, not between the columns
+
+        self.restore_deleted_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Also restore files that were deleted from your folders after they were burned",
+                        variable=self.restore_deleted_var).grid(row=3, column=1, columnspan=2, sticky="w",
+                                                                padx=8, pady=4)
+
+        row = ttk.Frame(f)
+        row.grid(row=4, column=1, columnspan=2, sticky="w", padx=8, pady=10)
+        self.btn_restore_preview = ttk.Button(row, text="Preview", command=self.do_restore_preview)
+        self.btn_restore = ttk.Button(row, text="Start restore", command=self.do_restore)
+        self.btn_restore_preview.pack(side="left")
+        self.btn_restore.pack(side="left", padx=6)
+        self.restore_info_var = tk.StringVar(value="Preview shows how many files and which discs are needed.")
+        ttk.Label(f, textvariable=self.restore_info_var, justify="left", wraplength=900,
+                  foreground="#444").grid(row=5, column=0, columnspan=3, sticky="w")
+
     def _build_settings(self, nb):
         f = ttk.Frame(nb, padding=10)
         nb.add(f, text="Settings")
@@ -231,6 +274,8 @@ class App:
         st(self.btn_mark, planned)
         st(self.btn_cancel_plan, planned)
         st(self.btn_verify, win)
+        st(self.btn_restore_preview, True)
+        st(self.btn_restore, True)
         self.cancel_btn.configure(state="normal" if self.busy else "disabled")
 
     # --------------------------------------------------- background jobs
@@ -284,6 +329,8 @@ class App:
                     self.drive_box["values"] = [f"{d.get('volume') or '?'}  {d.get('name', '')}" for d in payload]
                     if payload and self.drive_box.current() < 0:
                         self.drive_box.current(0)
+                elif kind == "restore_info":
+                    self.restore_info_var.set(payload)
                 elif kind == "media":
                     self.media = payload
                     self.media_var.set(burner.describe_media(payload))
@@ -437,7 +484,8 @@ class App:
                              "'Verify selected disc' on the Discs tab.")
                 return
         emit("progress", 0)
-        problems = burner.verify(cat, d, volume, log, progress=lambda p: emit("progress", p), cancel=self.cancel)
+        problems = burner.verify(cat, d, volume, log, cancel=self.cancel,
+                                 progress=lambda text, pct: emit("status", (text, pct)))
         if problems:
             for p in problems[:50]:
                 log("  " + p)
@@ -513,13 +561,112 @@ class App:
             self.log(f"{d['label']} marked as burned. Click 'Verify disc' to check it.")
             self.refresh_all()
 
+    # ------------------------------------------------------------ restore
+    def pick_restore_dest(self):
+        path = filedialog.askdirectory(title="Folder to restore your files into")
+        if path:
+            self.restore_dest_var.set(os.path.normpath(path))
+
+    def _restore_volume(self):
+        """Where discs are read from: the selected drive, or a folder if there is no drive."""
+        drive = self.current_drive()
+        if drive and drive.get("volume"):
+            return drive["volume"]
+        return filedialog.askdirectory(title="Where can the discs be read? (drive or folder)") or None
+
+    def _restore_catalog(self, cat, from_disc, volume, log):
+        """The catalog to restore from: the job's own, or a copy of the one on the disc in the drive."""
+        if not from_disc:
+            return cat
+        path, label = burner.copy_disc_catalog(volume, os.path.dirname(os.path.abspath(self.catalog_path)))
+        log(f"Using the catalog from disc {label}.")
+        return Catalog(path)
+
+    @staticmethod
+    def _restore_summary(p, include_deleted):
+        text = f"{p['files']:,} files, {gb(p['bytes'])}, from {len(p['discs'])} disc(s)"
+        if p["discs"]:
+            text += ": " + ", ".join(p["discs"][:12]) + (" …" if len(p["discs"]) > 12 else "")
+        if include_deleted:
+            text += f"\nIncludes {p['deleted']:,} deleted file(s)."
+        if p["not_backed_up"]:
+            text += f"\n{p['not_backed_up']:,} file(s) in the catalog are not on any disc yet and can't be restored."
+        return text
+
+    def do_restore_preview(self):
+        from_disc = self.restore_from_var.get() == "disc"
+        volume = self._restore_volume() if from_disc else None
+        if from_disc and not volume:
+            return
+        include_deleted = self.restore_deleted_var.get()
+
+        def job(cat, emit):
+            log = lambda m: emit("log", m)
+            rcat = self._restore_catalog(cat, from_disc, volume, log)
+            try:
+                text = self._restore_summary(restore.preview(rcat, include_deleted), include_deleted)
+            finally:
+                if rcat is not cat:
+                    rcat.close()
+            log(text)
+            emit("restore_info", text)
+        self.run_job("Restore preview", job)
+
+    def do_restore(self):
+        dest = self.restore_dest_var.get().strip()
+        if not dest:
+            messagebox.showinfo("Restore", "Choose the folder to restore into first.")
+            return
+        from_disc = self.restore_from_var.get() == "disc"
+        volume = self._restore_volume()
+        if not volume:
+            return
+        include_deleted = self.restore_deleted_var.get()
+        if not messagebox.askokcancel("Restore", f"Restore your files into\n{dest}\n\nDiscs are read from {volume}. "
+                                                 "You'll be asked for each disc in turn. "
+                                                 "Existing files are not overwritten."):
+            return
+
+        def job(cat, emit):
+            log = lambda m: emit("log", m)
+
+            def locate(label):
+                if burner.disc_label_at(volume) != label:
+                    emit("status", (f"Waiting for disc {label} in {volume} ...", None))
+                    emit("info", f"Insert disc {label} in {volume}.\n"
+                                 "The restore continues by itself once the disc is read.")
+                    if not burner.wait_for_disc(volume, label, timeout=None, cancel=self.cancel):
+                        return None
+                return volume
+
+            rcat = self._restore_catalog(cat, from_disc, volume, log)
+            try:
+                s = restore.run(rcat, dest, locate, include_deleted, log, cancel=self.cancel,
+                                progress=lambda text, pct: emit("status", (text, pct)))
+            finally:
+                if rcat is not cat:
+                    rcat.close()
+            for p in s["problems"][:50]:
+                log("  " + p)
+            if len(s["problems"]) > 50:
+                log(f"  ... and {len(s['problems']) - 50:,} more problem(s).")
+            text = (f"{'Restore stopped' if s['cancelled'] else 'Restore finished'}: {s['restored']:,} file(s) "
+                    f"restored, {s['already_there']:,} already there, {len(s['problems']):,} problem(s).")
+            if s["not_backed_up"]:
+                text += f"\n{len(s['not_backed_up']):,} file(s) were never burned to a disc and couldn't be restored."
+            if s["cancelled"]:
+                text += "\nStart the restore again to continue where it stopped."
+            emit("restore_info", text)
+            emit("info", text)
+        self.run_job(f"Restoring into {dest}", job)
+
     def do_search(self):
         self.search_tree.delete(*self.search_tree.get_children())
         term = self.search_var.get().strip()
         if not term:
             return
         for r in self.cat.search(term):
-            name = r["path"] + ("" if r["present"] else "   (old version)")
+            name = r["path"] + ("   (deleted)" if r["is_deleted"] else "" if r["present"] else "   (old version)")
             self.search_tree.insert("", "end", values=(
                 name, gb(r["size"]) if r["size"] >= 1e8 else f"{r['size'] / 1e6:,.1f} MB",
                 r["disc_label"] or "not on disc yet", r["disc_path"] or ""))

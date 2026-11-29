@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 
-from scanner import sha256_file
+from scanner import Meter, sha256_file
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PS1 = os.path.join(HERE, "burn_windows.ps1")
@@ -164,43 +164,66 @@ def export_folder(cat, disc, index_dir, dest, log=print, cancel=None):
     return root
 
 
-def wait_for_disc(volume, label, timeout=180):
-    """Wait until the disc with this label is readable at volume (e.g. 'E:\\')."""
-    marker = os.path.join(volume, "_index", "DISC_LABEL.txt")
-    end = time.time() + timeout
-    while time.time() < end:
-        try:
-            with open(marker, encoding="utf-8") as fh:
-                if fh.readline().strip() == label:
-                    return True
-        except OSError:
-            pass
-        time.sleep(3)
+def disc_label_at(volume):
+    """The label of the M-Disc Archiver disc readable at volume (e.g. 'E:\\'), or None."""
+    try:
+        with open(os.path.join(volume, "_index", "DISC_LABEL.txt"), encoding="utf-8") as fh:
+            return fh.readline().strip() or None
+    except OSError:
+        return None
+
+
+def copy_disc_catalog(volume, catalog_dir):
+    """Copy the catalog from the disc at volume into catalog_dir/restore, so it can be opened (a disc is
+    read-only). Returns (path of the copy, disc label)."""
+    label = disc_label_at(volume)
+    if not label:
+        raise RuntimeError(f"No M-Disc Archiver disc found at {volume}. Insert your newest disc and try again.")
+    out = os.path.join(catalog_dir, "restore", f"catalog-from-{label}.sqlite")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    for leftover in (out, out + "-wal", out + "-shm"):
+        if os.path.exists(leftover):
+            os.remove(leftover)
+    shutil.copyfile(os.path.join(volume, "_index", "catalog.sqlite"), out)
+    os.chmod(out, 0o666)        # files copied from a disc are read-only
+    return out, label
+
+
+def wait_for_disc(volume, label, timeout=180, cancel=None):
+    """Wait until the disc with this label is readable at volume. timeout=None waits until cancelled."""
+    end = None if timeout is None else time.time() + timeout
+    while end is None or time.time() < end:
+        if disc_label_at(volume) == label:
+            return True
+        if cancel and cancel.wait(3):
+            return False
+        if not cancel:
+            time.sleep(3)
     return False
 
 
 def verify(cat, disc, volume, log=print, progress=None, cancel=None):
-    """Hash every file on the disc and compare with the catalog. Returns a list of problems."""
-    marker = os.path.join(volume, "_index", "DISC_LABEL.txt")
-    try:
-        with open(marker, encoding="utf-8") as fh:
-            found = fh.readline().strip()
-    except OSError:
+    """Hash every file on the disc and compare with the catalog. Returns a list of problems.
+    progress(text, pct) is called a few times per second."""
+    found = disc_label_at(volume)
+    if not found:
         return [f"No M-Disc Archiver index found at {volume}. Is the right disc inserted?"]
     if found != disc["label"]:
         return [f"The disc in the drive is {found}, not {disc['label']}."]
     contents = cat.disc_contents(disc["id"])
+    meter = Meter(f"Verifying {disc['label']}", sum(r["size"] for r in contents), progress)
     problems = []
-    for i, r in enumerate(contents, 1):
+    for r in contents:
         path = os.path.join(volume, *r["disc_path"].split("/"))
+        before = meter.done
         try:
-            if sha256_file(path, cancel) != r["sha256"]:
+            if sha256_file(path, cancel, meter.add) != r["sha256"]:
                 problems.append(f"checksum mismatch: {r['disc_path']}")
         except InterruptedError:
             raise
         except OSError as e:
             problems.append(f"unreadable: {r['disc_path']} ({e})")
-        if progress:
-            progress(i * 100 // max(len(contents), 1))
+        meter.done = before + r["size"]      # keep the total right even if a file couldn't be read
+    meter.report()
     log(f"Verified {len(contents)} files on {disc['label']}: {len(problems)} problem(s)")
     return problems
